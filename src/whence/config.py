@@ -71,9 +71,11 @@ class TargetChannels(_Strict):
 
     kind: Literal["targets"]
     channels_csv: DataPath
+    # the Priority 3 telecommands (telecommands.csv next to channels_csv) as input
+    telecommands: bool = True
 
     def columns(self) -> ColumnSet:
-        return ColumnSet.targets(self.channels_csv)
+        return ColumnSet.targets(self.channels_csv, telecommands=self.telecommands)
 
 
 class IdentityScaling(_Strict):
@@ -487,7 +489,8 @@ label_delay = 20_160           # timesteps until labels are known (1 week at 30 
 [data]                         # relative paths are relative to --data-root
 path = "ESA_Mission1.parquet"
 labels_csv = "ESA-Mission1/labels.csv"  # anomaly_types.csv is read from next to it
-# or { kind = "targets", channels_csv = "ESA-Mission1/channels.csv" }
+# or { kind = "targets", channels_csv = "ESA-Mission1/channels.csv" }, which also
+# feeds the Priority 3 telecommands as input unless telecommands = false
 channels = { kind = "paper" }
 scaling = { kind = "identity" } # or "robust"; fitted on the rows before `until`
 

@@ -84,15 +84,27 @@ class ColumnSet:
         )
 
     @classmethod
-    def targets(cls: type[Self], channels_csv: Path) -> Self:
+    def targets(
+        cls: type[Self],
+        channels_csv: Path,
+        *,
+        telecommands: bool = True,
+    ) -> Self:
         """Every annotated channel (Target=YES), in natural order."""
+
+        def sort_by_id(names: Iterable[str]) -> tuple[str, ...]:
+            return tuple(sorted(names, key=lambda name: int(name.rsplit("_", 1)[1])))
+
         meta = pl.read_csv(channels_csv).filter(pl.col("Target") == "YES")
-        channels = tuple(
-            sorted(meta["Channel"], key=lambda name: int(name.rsplit("_", 1)[1])),
-        )
+        channels = sort_by_id(meta["Channel"])
+        commands = ()
+        if telecommands:
+            # Priority 3: the 11 telecommands the parquet holds; input only
+            meta = pl.read_csv(channels_csv.with_name("telecommands.csv"))
+            commands = sort_by_id(meta.filter(pl.col("Priority") == 3)["Telecommand"])
         return cls(
             channels=channels,
-            telecommands=(),
+            telecommands=commands,
             labels=tuple(f"is_anomaly_{c}" for c in channels),
         )
 
