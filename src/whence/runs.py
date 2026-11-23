@@ -117,8 +117,8 @@ def _run_arms(config: Config, run_dir: Path, jobs: int, seed: int) -> None:
     """
     initial = run_dir / "initial" / "model.pt"
     initial.parent.mkdir()
-    scaler = config.data.scaling.build()  # fitted by initial_training, shared by arms
-    initial_training(config, scaler, seed).save(initial)
+    model, scaler = initial_training(config, seed)  # the scaler is shared by arms
+    model.save(initial)
     data = config.data
     annotations = read_annotations(  # in scored rows, which start at `until`
         data.labels_csv,

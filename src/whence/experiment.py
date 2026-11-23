@@ -67,8 +67,8 @@ def build_model(config: Config) -> Model:
     return config.model.build(config.data.columns, config.device)
 
 
-def initial_training(config: Config, scaler: Scaler, seed: int) -> Model:
-    """Fits `scaler` in place on the rows before `until`, then trains on them."""
+def initial_training(config: Config, seed: int) -> tuple[Model, Scaler]:
+    """Fits the scaler on the rows before `until`, then trains on them."""
     cols = config.data.columns
     training = config.training
 
@@ -76,7 +76,7 @@ def initial_training(config: Config, scaler: Scaler, seed: int) -> Model:
     model = build_model(config)
     until = row_at(config.data.path, training.until)
     raw = torch.cat(list(EsaAdbDataset(config.data.path, cols=cols, rows=slice(until))))
-    scaler.fit(raw[:, : len(cols.features)].numpy())
+    scaler = config.data.scaling.build().fit(raw[:, : len(cols.features)].numpy())
     dataset = EsaAdbDataset(
         config.data.path,
         cols=cols,
@@ -102,7 +102,7 @@ def initial_training(config: Config, scaler: Scaler, seed: int) -> Model:
         desc="initial early stopping",
     )
     fit(model, lambda: train_data, torch.stack([w.data for w in validation]))
-    return model
+    return model, scaler
 
 
 def run_arm(  # noqa: PLR0913 - keyword-only
