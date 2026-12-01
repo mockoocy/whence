@@ -10,7 +10,7 @@ runs/<timestamp>-seed<seed>/
   dev/labels.npy, full/labels.npy  per scored row: any target channel anomalous
   <dev|full>/<arm>/scores.npy  per scored row, as `report` scores it (Result.scores)
   <dev|full>/<arm>/refits.json, metrics.json (by period: dev, and test in full/)
-  selection.json  each candidate's dev Range-PR-VUS, and the one selected
+  selection.json  each candidate's dev VUS-PR, and the one selected
   results.csv, results.md  per arm: its role and its dev and test metrics
 """
 
@@ -47,15 +47,15 @@ if TYPE_CHECKING:
 
 PACKAGES = ("numpy", "polars", "pyarrow", "pydantic", "torch")
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
-SELECT_BY = "RANGE_PR_VOLUME"  # the dev metric that picks the arm to test
+SELECT_BY = "VUS_PR"  # the dev metric that picks the arm to test
 TABLE = {
-    "RANGE_PR_VOLUME": "PR-VUS",
-    "RANGE_ROC_VOLUME": "ROC-VUS",
+    "VUS_PR": "PR-VUS",
+    "VUS_ROC": "ROC-VUS",
     "TRIMMED_MAE": "tMAE",
     "EW_F05": "F0.5",
     # rare events count as anomalies too
-    "RANGE_PR_VOLUME_RARE": "PR-VUS+rare",
-    "RANGE_ROC_VOLUME_RARE": "ROC-VUS+rare",
+    "VUS_PR_RARE": "PR-VUS+rare",
+    "VUS_ROC_RARE": "ROC-VUS+rare",
     "EW_F05_RARE": "F0.5+rare",
 }
 
@@ -219,6 +219,7 @@ def _run_arm(  # noqa: PLR0913 - what a spawned process needs
         _periods(config, end),
         annotations=annotations,
         thresholder=config.evaluation.threshold.build(),
+        vus_buffer=config.evaluation.vus_buffer,
     )
     _write_json(arm_dir / "metrics.json", metrics)
     return result.labels, metrics

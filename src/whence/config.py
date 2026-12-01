@@ -374,13 +374,16 @@ class RollingThresholdConfig(_Strict):
 
 class EvaluationConfig(_Strict):
     """Every arm but the baselines streams the development rows, before `dev_until`;
-    the one with the best dev Range-PR-VUS then streams again from the start to the
+    the one with the best dev VUS-PR then streams again from the start to the
     end of the file, as the baselines do, and is reported on the test rows.
     """
 
     dev_until: NaiveDatetime
     # arms that stream to the end whichever wins, to compare it with; not candidates
     baselines: tuple[ArmName, ...] = ()
+    # VUS averages over the buffer lengths 0..vus_buffer (a length w credits w // 2
+    # rows on either side of an anomaly): 60 reaches 30 rows (15 min) either side
+    vus_buffer: NonNegativeInt = 60
     # turns the errors into the detections the event-wise metrics count
     threshold: RollingThresholdConfig = Field(
         RollingThresholdConfig(kind="rolling"),
@@ -510,11 +513,12 @@ patience = 20
 delta = 1e-5                   # in MSE of the scaled values
 
 [evaluation]
-# arms but the baselines stream to here; the best by Range-PR-VUS on these rows
+# arms but the baselines stream to here; the best by VUS-PR on these rows
 # then streams again to the end, and is reported on the rows from here on.
 # 2007-01-01 is where ESA-ADB's Mission 1 test set starts.
 dev_until = 2007-01-01T00:00:00
 baselines = ["frozen"]         # stream to the end whichever wins; not candidates
+vus_buffer = 60                # VUS: buffer lengths 0..60, up to 15 min either side
 # detections for the event-wise F0.5: validation-gated-cl's rolling threshold
 threshold = { kind = "rolling", window = 5000, mean_factor = 1.3, std_factor = 8.5 }
 

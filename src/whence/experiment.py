@@ -1,6 +1,5 @@
 import logging
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -13,7 +12,6 @@ from whence.aggregator import HorizonAggregator
 from whence.cycle import EarlyStopping, split
 from whence.esa_adb import Annotations, EsaAdbDataset, row_at
 from whence.events import Window
-from whence.time_eval_metrics.range_metrics import RangePrAUC
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -239,16 +237,17 @@ def report(
     *,
     annotations: Annotations,  # in scored rows
     thresholder: Thresholder,
-    max_buffer_size: int = 6,  # slopes of at most 3 rows, ESA-ADB's point anomalies
+    vus_buffer: int,
 ) -> dict[str, dict[str, float]]:
     """Metrics of each period (a slice of the scored rows) by its name; periods
     without rows are left out. The event-wise ones count the rows `thresholder`
-    detects, over the whole stream at once.
+    detects, over the whole stream at once; VUS averages over the buffer lengths
+    0..vus_buffer.
     """
     n = len(result.labels)
     detected = thresholder.detect(result.errors)
     return {
-        name: _metrics(result, detected, annotations, rows, max_buffer_size)
+        name: _metrics(result, detected, annotations, rows, vus_buffer)
         for name, rows in periods.items()
         if len(range(n)[rows])
     }
@@ -259,7 +258,7 @@ def _metrics(
     detected: np.ndarray,
     annotations: Annotations,
     rows: slice,
-    max_buffer_size: int,
+    vus_buffer: int,
 ) -> dict[str, float]:
     span = range(len(result.labels))[rows]
     anomalous = result.labels[rows]
@@ -280,13 +279,13 @@ def _metrics(
             logger.warning("rows %s: no label variety, skipping VUS%s", rows, suffix)
             continue
         logger.info(
-            "evaluating %d rows: Range PR/ROC VUS%s, buffer sizes 0..%d",
+            "evaluating %d rows: VUS-PR/ROC%s, buffer lengths 0..%d",
             len(y_true),
             suffix,
-            max_buffer_size,
+            vus_buffer,
         )
-        pr, roc = range_vus(y_true.astype(np.int_), scores, max_buffer_size)
-        metrics |= {f"RANGE_PR_VOLUME{suffix}": pr, f"RANGE_ROC_VOLUME{suffix}": roc}
+        pr, roc = vus(y_true, scores, vus_buffer)
+        metrics |= {f"VUS_PR{suffix}": pr, f"VUS_ROC{suffix}": roc}
     return metrics
 
 
@@ -401,25 +400,75 @@ def trimmed_mae(errors: np.ndarray, cutoff: float = 95) -> float:
     return float(np.mean([c[c <= np.percentile(c, cutoff)].mean() for c in errors.T]))
 
 
-def range_vus(
+def vus(
     y_true: np.ndarray,
     y_score: np.ndarray,
-    max_buffer_size: int,
+    max_buffer: int,
+    n_thresholds: int = 250,
 ) -> tuple[float, float]:
-    """TimeEval's RangePrVUS and RangeRocVUS scores. Both average, over buffer sizes,
-    one AUC of the same TimeEval computation, which yields both AUCs at once; here it
-    runs once per buffer size instead of once per metric, the sizes in threads.
+    """VUS-PR and VUS-ROC (Boniol et al. 2025, arXiv:2502.13318): the range-based
+    AP and ROC AUC averaged over the buffer lengths 0..max_buffer, as the authors'
+    RangeAUC_volume_opt (TheDatumOrg/VUS) computes them.
+
+    A buffer of length w gives the w // 2 rows on either side of an anomaly a
+    label sqrt(1 - d / w) at distance d (overlapping buffers add up, capped at 1),
+    but only on the rows a threshold detects (eq. 13): an undetected buffer is no
+    false negative. Anomalies whose buffers touch merge into one event for the
+    existence reward. Thresholds are `n_thresholds` scores evenly spaced in rank;
+    AP is step-wise (eq. 12), ROC AUC trapezoidal from (0, 0) to (1, 1).
     """
+    n = len(y_score)
+    anomalous = y_true > 0
+    edges = np.diff(np.r_[0, anomalous.astype(np.int8), 0])
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1) - 1
+    positives = anomalous.sum()
+    ranked = np.sort(y_score)
+    thresholds = ranked[::-1][np.linspace(0, n - 1, n_thresholds).astype(np.int_)]
+    detected = n - np.searchsorted(ranked, thresholds)  # rows at or above each
 
-    def aucs(buffer_size: int) -> tuple[float, float]:
-        metric = RangePrAUC(buffer_size=buffer_size)
-        pr, roc, _ = metric._range_pr_roc_auc_support(y_true, y_score)  # noqa: SLF001
-        return pr, roc
+    # only rows within the largest buffer of an anomaly can carry a label
+    half = max_buffer // 2
+    region = np.unique(
+        np.concatenate(
+            [
+                np.arange(max(s - half, 0), min(e + half, n - 1) + 1)
+                for s, e in zip(starts, ends, strict=True)
+            ],
+        ),
+    )
+    by_score = np.argsort(-y_score[region], kind="stable")
+    # how many region rows, and anomalies among them, each threshold detects
+    hits = np.searchsorted(-y_score[region][by_score], -thresholds, side="right")
+    found = np.r_[0, np.cumsum(anomalous[region][by_score])][hits]
+    scores = np.r_[y_score[region], -np.inf]  # -inf: reduceat's index past the end
 
-    sizes = range(max_buffer_size + 1)
-    # numpy releases the GIL in the array passes that take the time; on a laptop
-    # memory bandwidth, not the GIL, capped processes at the same speed-up
-    with ThreadPoolExecutor() as pool:
-        prs, rocs = map(np.array, zip(*pool.map(aucs, sizes), strict=True))
-    # averaged as RangePrVUS/RangeRocVUS.score do, so the results are identical
-    return float(np.sum(prs) / len(sizes)), float(np.sum(rocs) / len(sizes))
+    prs, rocs = [], []
+    for w in range(max_buffer + 1):
+        h = w // 2
+        d = np.arange(1, h + 1)
+        rows = np.r_[(ends[:, None] + d).ravel(), (starts[:, None] - d).ravel()]
+        inside = (rows >= 0) & (rows < n)
+        slopes = np.tile(np.sqrt(1 - d / w), 2 * len(starts))  # d is empty for w < 2
+        label = np.bincount(
+            np.searchsorted(region, rows[inside]),
+            slopes[inside],
+            len(region),
+        )
+        label = np.where(anomalous[region], 1, np.minimum(label, 1))
+        tp = np.r_[0, np.cumsum(label[by_score])][hits]
+        # eq. 15: the mean of the anomalies and the labels, which add detected buffers
+        p = positives + (tp - found) / 2
+
+        # events: anomalies whose buffers do not touch stay apart
+        apart = starts[1:] - ends[:-1] > 2 * h
+        first = np.searchsorted(region, np.maximum(starts[np.r_[True, apart]] - h, 0))
+        last = np.searchsorted(region, np.minimum(ends[np.r_[apart, True]] + h, n - 1))
+        bounds = np.column_stack([first, last + 1]).ravel()
+        peaks = np.sort(np.maximum.reduceat(scores, bounds)[::2])
+        existence = (len(peaks) - np.searchsorted(peaks, thresholds)) / len(peaks)
+
+        tpr = np.r_[0, np.minimum(tp / p, 1) * existence, 1]
+        fpr = np.r_[0, (detected - tp) / (n - p), 1]
+        prs.append(np.sum(np.diff(tpr[:-1]) * tp / detected))
+        rocs.append(np.trapezoid(tpr, fpr))
+    return float(np.mean(prs)), float(np.mean(rocs))
