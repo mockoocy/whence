@@ -1,11 +1,16 @@
 import logging
+import re
+import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from sklearn.metrics import average_precision_score, roc_auc_score
 from tqdm import tqdm
 
 from whence.aggregator import HorizonAggregator
@@ -14,8 +19,8 @@ from whence.esa_adb import Annotations, EsaAdbDataset, row_at
 from whence.events import Window
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from datetime import datetime
-    from pathlib import Path
 
     from whence.admission import Admission
     from whence.config import ArmConfig, Config
@@ -31,6 +36,9 @@ LEARNED = {True: "update kept", False: "update rejected", None: "nothing learned
 # Albeit I'd treat them as such, it is beneficial for comparisons.
 SELECTIONS = {"": ("Anomaly",), "_RARE": ("Anomaly", "Rare Event")}
 BETA = 0.5  # For F_{0.5} metric computation
+# seconds spent scoring, detecting changes (admission) and learning, then the peak
+# memory: resident above the stream's start, and allocated by torch on the GPU
+COSTS = ("SCORE_S", "DETECT_S", "UPDATE_S", "PEAK_RSS_MB", "PEAK_GPU_MB")
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +49,8 @@ class Result:
     labels: np.ndarray  # (timesteps,) True where any target channel is anomalous
     rare: np.ndarray  # (timesteps,) True where any target channel has a rare event
     refits: list[tuple[int, bool]]  # (step, kept)
+    # per batch: the rows scored by its end, then COSTS so far (NaN: no GPU)
+    costs: np.ndarray  # (batches, 1 + len(COSTS))
 
     @property
     def adapted_at(self) -> list[int]:
@@ -54,6 +64,57 @@ class Result:
         """Per row anomaly score: the largest error over channels."""
         # largest channels may dominate tho, by having errors with highest scale.
         return self.errors.max(axis=1)
+
+
+class _Costs:
+    """Time and memory one arm spends on its stream, recorded after each batch.
+
+    Memory counts from the start of the stream, so the harness's result arrays
+    (allocated before it) and the arm's process start-up are left out; the stream's
+    read buffers, the same for every arm, are in.
+    """
+
+    def __init__(self, device: str) -> None:
+        self._device = device
+        self._cuda = device.startswith("cuda")
+        self._seconds = dict.fromkeys(COSTS[:3], 0.0)
+        self._records: list[tuple[float, ...]] = []
+        if self._cuda:
+            torch.cuda.reset_peak_memory_stats(device)
+        # ponytail: Linux-only (/proc); "5" resets the peak RSS to the current one
+        try:
+            Path("/proc/self/clear_refs").write_text("5")
+        except OSError:
+            logger.warning("cannot reset the peak RSS: PEAK_RSS_MB misses until it")
+        self._base = _peak_rss_mb()
+
+    @contextmanager
+    def timed(self, key: str) -> Iterator[None]:
+        start = self._now()
+        yield
+        self._seconds[key] += self._now() - start
+
+    def record(self, rows: int) -> None:
+        gpu = (
+            torch.cuda.max_memory_allocated(self._device) / 2**20
+            if self._cuda
+            else np.nan
+        )
+        rss = _peak_rss_mb() - self._base
+        self._records.append((rows, *self._seconds.values(), rss, gpu))
+
+    def array(self) -> np.ndarray:
+        return np.array(self._records)
+
+    def _now(self) -> float:
+        if self._cuda:  # queued GPU work belongs to the call that queued it
+            torch.cuda.synchronize(self._device)
+        return time.perf_counter()
+
+
+def _peak_rss_mb() -> float:
+    status = Path("/proc/self/status").read_text()
+    return int(re.search(r"VmHWM:\s+(\d+) kB", status)[1]) / 1024
 
 
 def device_name(device: str) -> str:
@@ -119,6 +180,15 @@ def run_arm(  # noqa: PLR0913 - keyword-only
     over have arrived (`label_delay`), the strategy learns from it before the next
     window is scored.
     """
+    samples = _stream(config, scaler, end)
+    # preallocated: a list of per-row arrays costs ~800 B/row, 12 GB on Mission 1;
+    # filled now, so their memory is in place before _Costs starts counting
+    n_channels = len(config.data.columns.channels)
+    errors = np.full((len(samples), n_channels), np.nan, np.float32)
+    labels = np.full(len(samples), fill_value=False)
+    rare = np.full(len(samples), fill_value=False)
+    costs = _Costs(config.device)
+
     torch.manual_seed(seed)
     model = build_model(config)
     model.load(initial)
@@ -128,12 +198,11 @@ def run_arm(  # noqa: PLR0913 - keyword-only
     n_scored = config.model.n_scored
     aggregator = HorizonAggregator(
         horizon=n_scored,
-        n_targets=len(config.data.columns.channels),
+        n_targets=n_channels,
         method=config.model.aggregation,
     )
 
     waiting: deque[list[Window]] = deque()  # concepts whose labels have not arrived
-    samples = _stream(config, scaler, end)
     logger.info(
         "arm %s: %d windows from %s; model %s; strategy %s; admission %s",
         desc,
@@ -143,10 +212,6 @@ def run_arm(  # noqa: PLR0913 - keyword-only
         arm.strategy,
         arm.admission,
     )
-    # preallocated: a list of per-row arrays costs ~800 B/row, 12 GB on Mission 1
-    errors = np.empty((len(samples), len(config.data.columns.channels)), np.float32)
-    labels = np.empty(len(samples), np.bool_)
-    rare = np.empty(len(samples), np.bool_)
     scored = 0  # rows scored so far
 
     windows = enumerate(tqdm(samples, desc=desc, unit="step"))
@@ -157,13 +222,15 @@ def run_arm(  # noqa: PLR0913 - keyword-only
     while batch := stale + list(
         islice(windows, config.score_batch_size - len(stale)),
     ):
-        sample_errors = strategy.predict(_windows(batch, config.device))
+        with costs.timed("SCORE_S"):
+            sample_errors = strategy.predict(_windows(batch, config.device))
         scores = aggregator.peek(sample_errors).max(dim=1).values  # as Result.scores
-        n, concept = (
-            _offer(admission, batch, scores.tolist(), waiting, config.label_delay)
-            if admission
-            else (len(batch), None)
-        )
+        with costs.timed("DETECT_S"):
+            n, concept = (
+                _offer(admission, batch, scores.tolist(), waiting, config.label_delay)
+                if admission
+                else (len(batch), None)
+            )
         rows = slice(scored, scored + n)
         errors[rows] = aggregator.push(sample_errors[:n]).numpy()
         first_scored = torch.stack([s.labels[-n_scored] for _, s in batch[:n]])
@@ -179,13 +246,15 @@ def run_arm(  # noqa: PLR0913 - keyword-only
                 step,
                 len(concept),
             )
-            kept = strategy.learn(concept)
+            with costs.timed("UPDATE_S"):
+                kept = strategy.learn(concept)
             logger.info("arm %s, step %d: %s", desc, step, LEARNED[kept])
             if kept is not None:
                 refits.append((step, kept))
+        costs.record(scored)
 
     assert scored == len(samples), f"stream yielded {scored} of {len(samples)} windows"
-    return Result(errors, labels, rare, refits)
+    return Result(errors, labels, rare, refits, costs.array())
 
 
 def _windows(batch: list[tuple[int, Sample]], device: str) -> torch.Tensor:
@@ -271,22 +340,41 @@ def _metrics(
         "rejected": len(kept) - sum(kept),
         "TRIMMED_MAE": trimmed_mae(result.errors[rows]),
     }
+    metrics |= _costs(result.costs, span)
     metrics |= _event_wise_metrics(annotations, detected[rows], span)
     scores = result.scores()[rows]
     # the rows to detect, by the suffix of SELECTIONS
     for suffix, y_true in (("", anomalous), ("_RARE", anomalous | result.rare[rows])):
         if not 0 < y_true.sum() < len(y_true):
-            logger.warning("rows %s: no label variety, skipping VUS%s", rows, suffix)
+            logger.warning("rows %s: no label variety, skipping AUC%s", rows, suffix)
             continue
         logger.info(
-            "evaluating %d rows: VUS-PR/ROC%s, buffer lengths 0..%d",
+            "evaluating %d rows: AUC and VUS (buffer lengths 0..%d) PR/ROC%s",
             len(y_true),
-            suffix,
             vus_buffer,
+            suffix,
         )
         pr, roc = vus(y_true, scores, vus_buffer)
-        metrics |= {f"VUS_PR{suffix}": pr, f"VUS_ROC{suffix}": roc}
+        metrics |= {
+            f"VUS_PR{suffix}": pr,
+            f"VUS_ROC{suffix}": roc,
+            # step-wise AP, as VUS's eq. 12: no optimistic interpolation
+            f"AUC_PR{suffix}": float(average_precision_score(y_true, scores)),
+            f"AUC_ROC{suffix}": float(roc_auc_score(y_true, scores)),
+        }
     return metrics
+
+
+def _costs(costs: np.ndarray, span: range) -> dict[str, float]:
+    """COSTS of a period: the seconds spent in it, and the memory peaks by its end;
+    a batch across its start counts towards the period before.
+    """
+    # the first batch ending at or after the period's start, and its end
+    first, last = np.searchsorted(costs[:, 0], [span.start, span.stop])
+    spent = costs[last, 1:4] - (costs[first, 1:4] if span.start else 0)
+    values = [*spent, *costs[last, 4:]]
+    # NaN: no GPU
+    return {k: float(v) for k, v in zip(COSTS, values, strict=True) if not np.isnan(v)}
 
 
 def _event_wise_metrics(

@@ -51,12 +51,19 @@ SELECT_BY = "VUS_PR"  # the dev metric that picks the arm to test
 TABLE = {
     "VUS_PR": "PR-VUS",
     "VUS_ROC": "ROC-VUS",
+    "AUC_PR": "AUC-PR",
+    "AUC_ROC": "AUC-ROC",
     "TRIMMED_MAE": "tMAE",
     "EW_F05": "F0.5",
     # rare events count as anomalies too
     "VUS_PR_RARE": "PR-VUS+rare",
     "VUS_ROC_RARE": "ROC-VUS+rare",
     "EW_F05_RARE": "F0.5+rare",
+    "SCORE_S": "score s",
+    "DETECT_S": "detect s",
+    "UPDATE_S": "update s",
+    "PEAK_RSS_MB": "RSS MB",
+    "PEAK_GPU_MB": "GPU MB",
 }
 
 Metrics = dict[str, dict[str, float]]  # by period, as `report` returns them
