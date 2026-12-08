@@ -1,8 +1,9 @@
 #!/bin/bash -l
-# usage: DATA_DIR=... VENV_DIR=... [UV=...] [JOBS=n] sbatch run.sbatch <experiment-dir>...
+# usage: DATA_DIR=... VENV_DIR=... [JOBS=n] sbatch run.sbatch <experiment-dir>...
 # e.g.   DATA_DIR=$PROJECT_DIR/data VENV_DIR=$PROJECT_DIR/.venv-gh200 \
-#          sbatch run.sbatch experiments/zscore/*
+#          sbatch --gres=gpu:1 run.sbatch experiments/zscore/*
 # JOBS: arms run at once, each in its own process (default 1)
+# VENV_DIR: a virtualenv with whence installed (editable),
 # Slurm does not create the log directory: mkdir -p logs first.
 #SBATCH --job-name=esa-adb-cad-baselines
 #SBATCH --nodes=1
@@ -15,17 +16,17 @@
 set -euo pipefail
 
 : "${DATA_DIR:?set DATA_DIR to the directory holding ESA_Mission1.parquet}"
-: "${VENV_DIR:?set VENV_DIR to a uv virtualenv, whose Python is copied to the node}"
-UV="${UV:-$HOME/.local/bin/uv}"
+: "${VENV_DIR:?set VENV_DIR to the virtualenv with whence installed}"
 
-cd "$SLURM_SUBMIT_DIR"
-LOCAL=$MEMFS
+module load GCCcore/15.2.0
+module load Python/3.14.2
 
-PY=$(readlink -f "$VENV_DIR/bin/python")
-cp -r "$(dirname "$(dirname "$PY")")" "$LOCAL/python"
-export UV_PROJECT_ENVIRONMENT=$LOCAL/venv UV_LINK_MODE=copy UV_OFFLINE=1
-time "$UV" sync --frozen --python "$LOCAL/python/bin/$(basename "$PY")"
-source "$LOCAL/venv/bin/activate"
+time cp -a "$VENV_DIR" "$MEMFS/venv"
+PYTHON=$MEMFS/venv/bin/python
+# I tend to forget to request a gpu
+"$PYTHON" -c 'import platform, sys, torch, whence
+print(sys.prefix, platform.machine(), "torch", torch.__version__,
+      "cuda", torch.cuda.is_available(), "whence", whence.__file__)'
 
 JOBS="${JOBS:-1}"
 # split the cores between the arms, or each starts one thread per core
@@ -33,5 +34,6 @@ if [[ -n "${SLURM_CPUS_PER_TASK:-}" ]]; then
     export OMP_NUM_THREADS=$(( SLURM_CPUS_PER_TASK / JOBS > 0 ? SLURM_CPUS_PER_TASK / JOBS : 1 ))
 fi
 
+cd "$SLURM_SUBMIT_DIR"
 export PYTHONUNBUFFERED=1
-srun whence run --jobs "$JOBS" --data-root "$DATA_DIR" "$@"
+srun "$PYTHON" -m whence run --jobs "$JOBS" --data-root "$DATA_DIR" "$@"
