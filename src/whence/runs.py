@@ -10,6 +10,8 @@ runs/<timestamp>-seed<seed>/
   dev/labels.npy, full/labels.npy  per scored row: any target channel anomalous
   <dev|full>/<arm>/scores.npy  per scored row, as `report` scores it (Result.scores)
   <dev|full>/<arm>/refits.json, metrics.json (by period: dev, and test in full/)
+  full/<arm>/snapshots/, matrix.json  the model after each concept it learned
+                (one file per distinct state), and the results matrix over them
   selection.json  each candidate's dev VUS-PR, and the one selected
   results.csv, results.md  per arm: its role and its dev and test metrics
 """
@@ -34,15 +36,23 @@ from typing import TYPE_CHECKING, TextIO
 
 import numpy as np
 
-from whence.config import TEMPLATE, Config, load_config
+from whence.config import TEMPLATE, ArmConfig, Config, FrozenConfig, load_config
 from whence.esa_adb import read_annotations, row_at
-from whence.experiment import Result, device_name, initial_training, report, run_arm
+from whence.experiment import (
+    MATRIX,
+    Result,
+    device_name,
+    initial_training,
+    report,
+    run_arm,
+    task_metrics,
+    transfer,
+)
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
     from pathlib import Path
 
-    from whence.config import ArmConfig
     from whence.esa_adb import Annotations, Scaler
 
 PACKAGES = ("numpy", "polars", "pyarrow", "pydantic", "torch")
@@ -64,7 +74,14 @@ TABLE = {
     "UPDATE_S": "update s",
     "PEAK_RSS_MB": "RSS MB",
     "PEAK_GPU_MB": "GPU MB",
+    # the results matrix's (full runs of arms that learn)
+    **{
+        f"{key}_{summary}": f"{label} {summary}"
+        for key, label in (("VUS_PR", "PR-VUS"), ("EW_F05", "F0.5"))
+        for summary in ("AIP", "BWT", "FWT", "FM")
+    },
 }
+FROZEN = ArmConfig(strategy=FrozenConfig(kind="frozen"))  # scores a snapshot as is
 
 Metrics = dict[str, dict[str, float]]  # by period, as `report` returns them
 
@@ -207,8 +224,11 @@ def _run_arm(  # noqa: PLR0913 - what a spawned process needs
     annotations: Annotations,
 ) -> tuple[np.ndarray, Metrics]:
     """Run one arm into `arm_dir`, scoring the rows before `end`; return its labels
-    and metrics.
+    and metrics. A full run (`end` None, the reported ones) also gets the results
+    matrix of the concepts it learned.
     """
+    arm_dir.mkdir()
+    full = end is None
     # every arm starts from the same pre-trained model
     result = run_arm(
         config,
@@ -218,18 +238,127 @@ def _run_arm(  # noqa: PLR0913 - what a spawned process needs
         seed=seed,
         desc=arm_dir.name,
         end=end,
+        snapshots=arm_dir / "snapshots" if full else None,
     )
     # scores reach disk before the metrics, which can still fail
     _save_result(arm_dir, result)
+    periods = _periods(config, end)
     metrics = report(
         result,
-        _periods(config, end),
+        periods,
         annotations=annotations,
         thresholder=config.evaluation.threshold.build(),
         vus_buffer=config.evaluation.vus_buffer,
     )
     _write_json(arm_dir / "metrics.json", metrics)
-    return result.labels, metrics
+    labels, tasks = result.labels, result.tasks
+    del result  # its errors are as large as each snapshot's, scored next
+    if full and tasks:
+        matrix = _results_matrix(
+            config,
+            tasks,
+            scaler,
+            seed=seed,
+            annotations=annotations,
+            desc=arm_dir.name,
+        )
+        _write_json(arm_dir / "matrix.json", _matrix_json(tasks, matrix))
+        for name, rows in periods.items():
+            span = range(len(labels))[rows]
+            # the tasks wholly inside the period, as its metrics' events are
+            inside = [
+                i
+                for i, (first, last, _) in enumerate(tasks)
+                if span.start <= first and last < span.stop
+            ]
+            if inside:
+                cells = np.ix_(inside, inside)
+                metrics[name] |= {
+                    f"{key}_{summary}": value
+                    for key, m in matrix.items()
+                    for summary, value in transfer(m[cells]).items()
+                }
+        _write_json(arm_dir / "metrics.json", metrics)
+    return labels, metrics
+
+
+def _results_matrix(  # noqa: PLR0913 - keyword-only
+    config: Config,
+    tasks: list[tuple[int, int, Path | None]],
+    scaler: Scaler,
+    *,
+    seed: int,
+    annotations: Annotations,
+    desc: str,
+) -> dict[str, np.ndarray]:
+    """R[i, j] of each MATRIX metric: the arm's model right after task i (its i-th
+    learned concept) on task j's rows. Each distinct snapshot streams the run's
+    rows once, as a frozen arm, thresholded over all of them as `report` does.
+    """
+    files = [snapshot for *_, snapshot in tasks]
+    spans = [range(first, last + 1) for first, last, _ in tasks]
+    matrix = {key: np.full((len(tasks), len(tasks)), np.nan) for key in MATRIX}
+    for snapshot in dict.fromkeys(files):
+        cells = _snapshot_cells(
+            config,
+            snapshot,
+            scaler,
+            seed=seed,
+            annotations=annotations,
+            spans=spans,
+            desc=desc,
+        )
+        rows = [i for i, file in enumerate(files) if file == snapshot]
+        for key in MATRIX:
+            matrix[key][rows] = [cell[key] for cell in cells]
+    return matrix
+
+
+def _snapshot_cells(  # noqa: PLR0913 - keyword-only
+    config: Config,
+    snapshot: Path,
+    scaler: Scaler,
+    *,
+    seed: int,
+    annotations: Annotations,
+    spans: list[range],
+    desc: str,
+) -> list[dict[str, float]]:
+    """The MATRIX metrics of one snapshot on each task's rows. A function of its
+    own, so the stream's errors are freed before the next snapshot's.
+    """
+    desc = f"{desc} after task {snapshot.stem}"
+    scored = run_arm(config, FROZEN, snapshot, scaler, seed=seed, desc=desc)
+    detected = config.evaluation.threshold.build().detect(scored.errors)
+    scores = scored.scores()
+    return [
+        task_metrics(
+            scored.labels,
+            scores,
+            detected,
+            annotations=annotations,
+            span=span,
+            vus_buffer=config.evaluation.vus_buffer,
+        )
+        for span in spans
+    ]
+
+
+def _matrix_json(
+    tasks: list[tuple[int, int, Path | None]],
+    matrix: dict[str, np.ndarray],
+) -> dict:
+    return {
+        "tasks": [
+            {"first": first, "last": last, "snapshot": snapshot.name}
+            for first, last, snapshot in tasks
+        ],
+        # undefined cells (a task without anomalies) as null
+        **{
+            key: [[None if np.isnan(v) else v for v in row] for row in m.tolist()]
+            for key, m in matrix.items()
+        },
+    }
 
 
 def _periods(config: Config, end: datetime | None) -> dict[str, slice]:
@@ -246,7 +375,6 @@ def _periods(config: Config, end: datetime | None) -> dict[str, slice]:
 
 
 def _save_result(arm_dir: Path, result: Result) -> None:
-    arm_dir.mkdir()
     np.save(arm_dir / "scores.npy", result.scores().astype(np.float32))
     _write_json(
         arm_dir / "refits.json",
@@ -261,7 +389,8 @@ def _results(
     selected: str | None,
 ) -> list[dict]:
     """One row per arm, in config order: its role and its metrics as
-    <period>.<metric>; the dev ones from its dev run when it had one.
+    <period>.<metric>; the dev ones from its dev run when it had one, but those
+    only a full run computes (the results matrix's) from its full run.
     """
     rows = []
     for name in config.arms:
@@ -272,9 +401,11 @@ def _results(
             if name == selected
             else ""
         )
-        periods = full.get(name, {}) | dev.get(name, {})
         metrics = {
-            f"{p}.{k}": v for p, values in periods.items() for k, v in values.items()
+            f"{p}.{k}": v
+            for run in (full, dev)  # dev last, so its values win
+            for p, values in run.get(name, {}).items()
+            for k, v in values.items()
         }
         rows.append({"arm": name, "role": role} | metrics)
     return rows

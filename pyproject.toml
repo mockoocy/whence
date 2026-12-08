@@ -15,14 +15,6 @@ dependencies = [
     "tqdm>=4.70.1",
 ]
 
-[tool.uv.workspace]
-members = [
-    "pyCLAD",
-]
-
-[tool.uv.sources]
-pyclad = { workspace = true, editable = true }
-
 [project.scripts]
 whence = "whence.__main__:main"
 

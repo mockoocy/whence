@@ -1,3 +1,5 @@
+import hashlib
+import io
 import logging
 import re
 import time
@@ -39,6 +41,7 @@ BETA = 0.5  # For F_{0.5} metric computation
 # seconds spent scoring, detecting changes (admission) and learning, then the peak
 # memory: resident above the stream's start, and allocated by torch on the GPU
 COSTS = ("SCORE_S", "DETECT_S", "UPDATE_S", "PEAK_RSS_MB", "PEAK_GPU_MB")
+MATRIX = ("VUS_PR", "EW_F05")  # the metrics of the results matrix
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,9 @@ class Result:
     refits: list[tuple[int, bool]]  # (step, kept)
     # per batch: the rows scored by its end, then COSTS so far (NaN: no GPU)
     costs: np.ndarray  # (batches, 1 + len(COSTS))
+    # per concept the strategy learned from, in order: its first and last scored
+    # row, and the file of the model right after (None: no snapshots asked for)
+    tasks: list[tuple[int, int, Path | None]]
 
     @property
     def adapted_at(self) -> list[int]:
@@ -79,14 +85,10 @@ class _Costs:
         self._cuda = device.startswith("cuda")
         self._seconds = dict.fromkeys(COSTS[:3], 0.0)
         self._records: list[tuple[float, ...]] = []
-        if self._cuda:
-            torch.cuda.reset_peak_memory_stats(device)
-        # ponytail: Linux-only (/proc); "5" resets the peak RSS to the current one
-        try:
-            Path("/proc/self/clear_refs").write_text("5")
-        except OSError:
+        if not self._reset():
             logger.warning("cannot reset the peak RSS: PEAK_RSS_MB misses until it")
         self._base = _peak_rss_mb()
+        self._peaks = self._current()  # the RSS and GPU peaks before the last reset
 
     @contextmanager
     def timed(self, key: str) -> Iterator[None]:
@@ -94,14 +96,16 @@ class _Costs:
         yield
         self._seconds[key] += self._now() - start
 
+    @contextmanager
+    def untracked(self) -> Iterator[None]:
+        """Leave the block out of the costs: the evaluation's, not the arm's."""
+        self._peaks = np.fmax(self._peaks, self._current())
+        yield
+        self._reset()
+
     def record(self, rows: int) -> None:
-        gpu = (
-            torch.cuda.max_memory_allocated(self._device) / 2**20
-            if self._cuda
-            else np.nan
-        )
-        rss = _peak_rss_mb() - self._base
-        self._records.append((rows, *self._seconds.values(), rss, gpu))
+        rss, gpu = np.fmax(self._peaks, self._current())
+        self._records.append((rows, *self._seconds.values(), rss - self._base, gpu))
 
     def array(self) -> np.ndarray:
         return np.array(self._records)
@@ -110,6 +114,22 @@ class _Costs:
         if self._cuda:  # queued GPU work belongs to the call that queued it
             torch.cuda.synchronize(self._device)
         return time.perf_counter()
+
+    def _current(self) -> np.ndarray:
+        """The RSS and GPU (NaN: none) peaks since the last reset, in MB."""
+        gpu = torch.cuda.max_memory_allocated(self._device) if self._cuda else np.nan
+        return np.array([_peak_rss_mb(), gpu / 2**20])
+
+    def _reset(self) -> bool:
+        """Start the peaks afresh; False if the RSS one cannot be."""
+        if self._cuda:
+            torch.cuda.reset_peak_memory_stats(self._device)
+        # ponytail: Linux-only (/proc); "5" resets the peak RSS to the current one
+        try:
+            Path("/proc/self/clear_refs").write_text("5")
+        except OSError:
+            return False
+        return True
 
 
 def _peak_rss_mb() -> float:
@@ -173,12 +193,14 @@ def run_arm(  # noqa: PLR0913 - keyword-only
     seed: int,
     desc: str,
     end: datetime | None = None,
+    snapshots: Path | None = None,
 ) -> Result:
     """Streams every row from `until` past one arm, scoring those before `end` (all
     of them if None). Each window is scored by its strategy, then offered to the
     arm's admission rule with its score; once the labels of a concept it handed
     over have arrived (`label_delay`), the strategy learns from it before the next
-    window is scored.
+    window is scored. With `snapshots`, the model after each concept is saved there,
+    unless it is the same as the last one saved.
     """
     samples = _stream(config, scaler, end)
     # preallocated: a list of per-row arrays costs ~800 B/row, 12 GB on Mission 1;
@@ -195,6 +217,8 @@ def run_arm(  # noqa: PLR0913 - keyword-only
     strategy = arm.strategy.build(model)
     admission = arm.admission.build() if arm.admission else None
     refits: list[tuple[int, bool]] = []
+    tasks: list[tuple[int, int, Path | None]] = []
+    saved: tuple[str, Path] | None = None  # the last snapshot's digest and file
     n_scored = config.model.n_scored
     aggregator = HorizonAggregator(
         horizon=n_scored,
@@ -251,10 +275,34 @@ def run_arm(  # noqa: PLR0913 - keyword-only
             logger.info("arm %s, step %d: %s", desc, step, LEARNED[kept])
             if kept is not None:
                 refits.append((step, kept))
+            if snapshots is not None:
+                with costs.untracked():
+                    saved = _snapshot(model, snapshots / f"{len(tasks)}.pt", saved)
+            snapshot = saved[1] if saved else None
+            tasks.append((concept[0].step, concept[-1].step, snapshot))
         costs.record(scored)
 
     assert scored == len(samples), f"stream yielded {scored} of {len(samples)} windows"
-    return Result(errors, labels, rare, refits, costs.array())
+    return Result(errors, labels, rare, refits, costs.array(), tasks)
+
+
+def _snapshot(
+    model: Model,
+    path: Path,
+    last: tuple[str, Path] | None,
+) -> tuple[str, Path]:
+    """Save the model to `path`, unless its state is `last`'s (e.g. an update was
+    rejected); the state's digest and the file it is in.
+    """
+    # a digest, not a copy: holding the state would count towards later peaks
+    buffer = io.BytesIO()
+    torch.save(model.state(), buffer)
+    digest = hashlib.sha256(buffer.getbuffer()).hexdigest()
+    if last is not None and digest == last[0]:
+        return last
+    path.parent.mkdir(exist_ok=True)
+    model.save(path)
+    return digest, path
 
 
 def _windows(batch: list[tuple[int, Sample]], device: str) -> torch.Tensor:
@@ -383,12 +431,9 @@ def _event_wise_metrics(
     span: range,
 ) -> dict[str, float]:
     """event_wise of each selection on the period's rows, from the intervals wholly
-    inside it, as ESA-ADB keeps those wholly inside its test set; selections with
-    no event in the period are left out.
+    inside it; selections with no event in the period are left out.
     """
-    inside = (annotations.start >= span.start) & (annotations.end <= span.stop - 1)
-    start, end, event, category = (field[inside] for field in annotations)
-    period = Annotations(start - span.start, end - span.start, event, category)
+    period = _within(annotations, span)
     metrics = {}
     for suffix, categories in SELECTIONS.items():
         selected = np.isin(period.category, categories)
@@ -402,6 +447,70 @@ def _event_wise_metrics(
             f"EW_F05{suffix}": f,
         }
     return metrics
+
+
+def _within(annotations: Annotations, span: range) -> Annotations:
+    """The intervals wholly inside the span's rows, as ESA-ADB keeps those wholly
+    inside its test set, in rows from the span's start.
+    """
+    inside = (annotations.start >= span.start) & (annotations.end <= span.stop - 1)
+    start, end, event, category = (field[inside] for field in annotations)
+    return Annotations(start - span.start, end - span.start, event, category)
+
+
+def task_metrics(  # noqa: PLR0913 - keyword-only
+    labels: np.ndarray,
+    scores: np.ndarray,
+    detected: np.ndarray,
+    *,
+    annotations: Annotations,
+    span: range,
+    vus_buffer: int,
+) -> dict[str, float]:
+    """The MATRIX metrics of one task's rows (a span of the scored rows), NaN where
+    undefined: VUS-PR without both anomalous and normal rows, F0.5 without an
+    anomaly event wholly inside.
+    """
+    rows = slice(span.start, span.stop)
+    y_true = labels[rows]
+    events = _within(annotations, span)
+    selected = np.isin(events.category, SELECTIONS[""])
+    return {
+        "VUS_PR": (
+            vus(y_true, scores[rows], vus_buffer)[0]
+            if 0 < y_true.sum() < len(y_true)
+            else np.nan
+        ),
+        "EW_F05": (
+            event_wise(events, selected, detected[rows])[2]
+            if selected.any()
+            else np.nan
+        ),
+    }
+
+
+def transfer(matrix: np.ndarray) -> dict[str, float]:
+    """The continual metrics of a results matrix R, row i the model after task i
+    and column j task j, as in Faber et al.'s survey: AIP (LROC with ROC-AUC),
+    BWT, FWT and FM. Each averages only its defined (not NaN) cells, a task
+    without anomalies leaving its column undefined; one with none is left out.
+    """
+    n = len(matrix)
+    if not n:
+        return {}
+    below = np.tril_indices(n, -1)
+    values = {
+        "AIP": matrix[np.tril_indices(n)],
+        "BWT": matrix[below] - np.diag(matrix)[below[1]],
+        "FWT": matrix[np.triu_indices(n, 1)],
+        # fmax skips NaN, so only an undefined column has an undefined maximum
+        "FM": np.fmax.reduce(matrix, axis=0) - matrix[-1],
+    }
+    return {
+        name: float(v[~np.isnan(v)].mean())
+        for name, v in values.items()
+        if (~np.isnan(v)).any()
+    }
 
 
 def event_wise(
